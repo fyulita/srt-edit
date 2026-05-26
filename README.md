@@ -27,4 +27,23 @@ As you can see, the time has to be in milliseconds. If you want to clear formatt
 srt-edit --clear-format The_Shining_1980.en.srt
 ```
 
-*srt-edit* changes the input file but also saves a backup with the `.original.srt` ending in case you mess up and wanna go back to the original.
+You can also combine both operations:
+
+```
+srt-edit -s 500 --clear-format The_Shining_1980.en.srt
+```
+
+## Behavior notes
+
+*srt-edit* edits the input file in place and saves a backup with the `.original.srt` ending.
+
+It is fairly tolerant of messy `.srt` files:
+
+* It preserves blocks even if the cue number is missing or there are extra lines around the timestamp.
+* It accepts spacing variations around the `-->` separator.
+* When clearing formatting, it removes common HTML-style tags (`<b>`, `<i>`, `<u>`, `<font>`) and common override tags such as `{\an8}`.
+
+If a negative shift would move one or more subtitles before `00:00:00,000`, the script warns you before changing anything. You can then:
+
+* continue and remove the affected subtitle blocks, or
+* abort and leave the file untouched.

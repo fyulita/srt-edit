@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 """
   srt-edit - (c) Federico Yulita 2021
@@ -7,178 +7,208 @@
 
 import argparse
 import os
+import re
+import shutil
+import tempfile
+
+
+TIMING_RE = re.compile(
+    r"^(?P<prefix>\s*)"
+    r"(?P<start>\d+:\d{2}:\d{2},\d{3})"
+    r"(?P<arrow>\s*-->\s*)"
+    r"(?P<end>\d+:\d{2}:\d{2},\d{3})"
+    r"(?P<suffix>[^\r\n]*)"
+    r"(?P<newline>\r?\n?)$"
+)
+TAG_RE = re.compile(
+    r"</?(?:b|i|u)>"
+    r"|<font[^>]*>"
+    r"|</font>"
+    r"|\{/?(?:b|i|u)\}"
+    r"|\{font[^}]*\}"
+    r"|\{/font\}"
+    r"|\{\\[^}]+\}",
+    re.IGNORECASE,
+)
 
 
 def main():
-    # Parse arguments and flags
-    parser = argparse.ArgumentParser(prog="srt-edit", description="A simple tool to edit .srt subtitles from the command line")
-    
+    parser = argparse.ArgumentParser(
+        prog="srt-edit",
+        description="A simple tool to edit .srt subtitles from the command line",
+    )
     parser.add_argument("-c", "--clear-format", action="store_true", help="clear formatting")
     parser.add_argument("file", type=str, help="input .srt file")
     parser.add_argument("-s", "--shift", type=int, help="shift subtitles by SHIFT (in ms)")
-    
+
     args = parser.parse_args()
-    
-    clear_format = args.clear_format
-    file = args.file
-    delay = args.shift
-    
-    # Error handling
-    if file[-4:] != ".srt":
-        print(f"srt-edit: error: argument -f/--file: invalid .srt file: '{file}'")
-    else:
-        # Save input file as [filename].original.srt
-        # Will create new file as [filename].srt with changes added
-        original_file = file[:-4] + ".original.srt"
-        os.rename(file, original_file)
 
-        if not delay is None or clear_format:
-            edit(original_file, delay, clear_format)
-        else:
-            print("srt-edit: error: no instruction given")
+    if args.shift is None and not args.clear_format:
+        parser.error("no instruction given")
+
+    if not args.file.lower().endswith(".srt"):
+        parser.error(f"invalid .srt file: '{args.file}'")
+
+    if not os.path.isfile(args.file):
+        parser.error(f"file not found: '{args.file}'")
+
+    lines = read_srt(args.file)
+    output_lines, removed_cues = transform(lines, args.shift, args.clear_format)
+
+    if removed_cues:
+        confirm_removal_or_abort(removed_cues)
+
+    backup_file(args.file)
+    write_srt(args.file, output_lines)
+
+    if removed_cues:
+        print(f"srt-edit: warning: removed {removed_cues} subtitle(s) that would become negative.")
 
 
-# Main loop to read original file and write a new one with all the changes
-def edit(file, delay, clear_format):
-    # Use original file for reading
-    reader = open(file, "r")
-    lines = reader.readlines()
-    # Create new file to write with changes
-    writer = open(file[:-13] + ".srt", "w")
-    
+def read_srt(file_path):
+    with open(file_path, "r", encoding="utf-8-sig", errors="replace", newline="") as reader:
+        return reader.readlines()
+
+
+def transform(lines, delay, clear_format):
+    output_lines = []
+    removed_cues = 0
+
+    for block_lines, separator_lines in split_blocks(lines):
+        processed_block, drop_block = process_block(block_lines, delay, clear_format)
+
+        if drop_block:
+            removed_cues += 1
+            continue
+
+        output_lines.extend(processed_block)
+        output_lines.extend(separator_lines)
+
+    return output_lines, removed_cues
+
+
+def split_blocks(lines):
     line_counter = 0
+
     while line_counter < len(lines):
-        # Write sequence number
-        writer.write(lines[line_counter])
-        line_counter += 1
-    
-        # Now we are in the timings part
-        # Add the delay if necessary
-        if not delay is None:
-            times = lines[line_counter]
-            start_time = times[0:12]
-            end_time = times[17:29]
-    
-            new_start_time = addDelay(start_time, delay)
-            new_end_time = addDelay(end_time, delay)
-            
-            new_times = new_start_time + " --> " + new_end_time + "\n"
-            writer.write(new_times)
-        else:
-            writer.write(lines[line_counter])
-        line_counter += 1
-    
-        # Now we are in the dialogue part
-        # Clear formatting if necessary
-        while line_counter < len(lines) and not lines[line_counter][:-1].isdigit():
-            if clear_format:
-                new_line = clearFormat(lines[line_counter])
-                writer.write(new_line)
-            else:
-                writer.write(lines[line_counter])
-                                                                                                              
+        block_start = line_counter
+        while line_counter < len(lines) and lines[line_counter].strip():
             line_counter += 1
-    
-    reader.close()
-    writer.close()
+        block_lines = lines[block_start:line_counter]
+
+        separator_start = line_counter
+        while line_counter < len(lines) and not lines[line_counter].strip():
+            line_counter += 1
+        separator_lines = lines[separator_start:line_counter]
+
+        yield block_lines, separator_lines
 
 
-# Takes a time and a delay and returns a new time with the delay added
-def addDelay(time, delay):
-    hour = int(time[0:2])
-    minute = int(time[3:5])
-    second = int(time[6:8])
-    milli = int(time[9:12])
+def process_block(block_lines, delay, clear_format):
+    if not block_lines:
+        return [], False
 
-    new_hour = hour
-    new_minute = minute
-    new_second = second
-    new_milli = milli + delay
-    
-    while new_milli >= 1000:
-        new_milli -= 1000
-        new_second += 1
+    timing_index = find_timing_line(block_lines)
+    processed_block = []
 
-    while new_milli < 0:
-        new_milli += 1000
-        new_second -= 1
+    for index, line in enumerate(block_lines):
+        if index == timing_index and delay is not None:
+            shifted_line, is_negative = shift_timing_line(line, delay)
+            if is_negative:
+                return [], True
+            processed_block.append(shifted_line)
+            continue
 
-    while new_second >= 60:
-        new_second -= 60
-        new_minute += 1
+        if clear_format and index != timing_index:
+            processed_block.append(clear_formatting(line))
+            continue
 
-    while new_second < 0:
-        new_second += 60
-        new_minute -= 1
+        processed_block.append(line)
 
-    while new_minute >= 60:
-        new_minute -= 60
-        new_hour += 1
-
-    while new_minute < 0:
-        new_minute += 60
-        new_hour -= 1
-
-    if new_hour < 0:
-        print("srt-edit: error: negative time introduced.")
-
-    new_time = f"{new_hour:02}" + ":" + f"{new_minute:02}" + ":" + f"{new_second:02}" + "," + f"{new_milli:03}"
-    return new_time
+    return processed_block, False
 
 
-# Clears format of string
-def clearFormat(line):
-    # Clear bold letters
-    line = line.replace("<b>", "")
-    line = line.replace("</b>", "")
-    line = line.replace("{b}", "")
-    line = line.replace("{/b}", "")
+def find_timing_line(block_lines):
+    for index, line in enumerate(block_lines):
+        if TIMING_RE.match(line):
+            return index
+    return None
 
-    # Clear italics
-    line = line.replace("<i>", "")
-    line = line.replace("</i>", "")
-    line = line.replace("{i}", "")
-    line = line.replace("{/i}", "")
 
-    # Clear underlines
-    line = line.replace("<u>", "")
-    line = line.replace("</u>", "")
-    line = line.replace("{u}", "")
-    line = line.replace("{/u}", "")
+def shift_timing_line(line, delay):
+    match = TIMING_RE.match(line)
+    if not match:
+        return line, False
 
-    # Clear font opening
-    f = 0
-    while f != -1:
-        f = line.find("<font")
-        if f == -1:
-            f = line.find("{font")
-        
-        if f != -1:
-            f_end = line[f:].find(">") + f
-            if f_end == -1:
-                f_end = line[f:].find("}") + f
+    start_ms = timecode_to_ms(match.group("start")) + delay
+    end_ms = timecode_to_ms(match.group("end")) + delay
 
-            line = line[:f] + line[f_end + 1:]
+    if start_ms < 0 or end_ms < 0:
+        return line, True
 
-    # Clear font closing
-    line = line.replace("</font>", "")
-    line = line.replace("{/font}", "")
+    shifted_line = (
+        f"{match.group('prefix')}{ms_to_timecode(start_ms)}"
+        f"{match.group('arrow')}{ms_to_timecode(end_ms)}"
+        f"{match.group('suffix')}{match.group('newline')}"
+    )
+    return shifted_line, False
 
-    # Clear positioning
-    p = 0
-    while p != -1:
-        p = line.find("</a")
-        if p == -1:
-            p = line.find("{/a")
 
-        if p != -1:
-            p_end = line[p:].find(">") + p
-            if p_end == -1:
-                p_end = line.find("}") + p
+def timecode_to_ms(timecode):
+    hour, minute, second_milli = timecode.split(":", maxsplit=2)
+    second, milli = second_milli.split(",", maxsplit=1)
+    return (
+        int(hour) * 3_600_000
+        + int(minute) * 60_000
+        + int(second) * 1_000
+        + int(milli)
+    )
 
-            line = line[:p] + line[p_end + 1:]
-    
-    return line
+
+def ms_to_timecode(total_ms):
+    hour, remainder = divmod(total_ms, 3_600_000)
+    minute, remainder = divmod(remainder, 60_000)
+    second, milli = divmod(remainder, 1_000)
+    return f"{hour:02}:{minute:02}:{second:02},{milli:03}"
+
+
+def clear_formatting(line):
+    return TAG_RE.sub("", line)
+
+
+def confirm_removal_or_abort(removed_cues):
+    print(
+        "srt-edit: warning: "
+        f"{removed_cues} subtitle(s) would end up before 00:00:00,000."
+    )
+
+    try:
+        answer = input("Continue and remove those subtitle(s)? [y/N]: ").strip().lower()
+    except EOFError:
+        answer = ""
+
+    if answer not in {"y", "yes"}:
+        raise SystemExit("srt-edit: operation cancelled.")
+
+
+def backup_file(file_path):
+    backup_path = file_path[:-4] + ".original.srt"
+    shutil.copyfile(file_path, backup_path)
+
+
+def write_srt(file_path, lines):
+    directory = os.path.dirname(os.path.abspath(file_path)) or "."
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        newline="",
+        dir=directory,
+        delete=False,
+    ) as writer:
+        writer.writelines(lines)
+        temp_name = writer.name
+
+    os.replace(temp_name, file_path)
 
 
 if __name__ == "__main__":
